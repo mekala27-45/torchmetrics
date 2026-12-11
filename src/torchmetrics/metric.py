@@ -466,25 +466,39 @@ class Metric(Module, ABC):
                 "``dist_sync_on_step=True``. Please overwrite the merge_state method in the metric class."
             )
 
+        # a plain state dict carries no update count, so it is counted as a single update
+        incoming_count = 1
         if isinstance(incoming_state, Metric):
             this_class = self.__class__
             if not isinstance(incoming_state, this_class):
                 raise ValueError(
                     f"Expected incoming state to be an instance of {this_class.__name__} but got {type(incoming_state)}"
                 )
+            incoming_count = incoming_state._update_count
             incoming_state = incoming_state.metric_state
 
         # merging changes the state, so a value cached by a previous ``compute`` call is no longer valid
         self._computed = None
-        self._reduce_states(incoming_state)
+        self._reduce_states(incoming_state, incoming_count=incoming_count, local_count=self._update_count)
+        self._update_count += incoming_count
 
-    def _reduce_states(self, incoming_state: dict[str, Any]) -> None:
+    def _reduce_states(
+        self, incoming_state: dict[str, Any], incoming_count: Optional[int] = None, local_count: int = 1
+    ) -> None:
         """Add an incoming metric state to the current state of the metric.
 
         Args:
             incoming_state: a dict containing a metric state similar metric itself
+            incoming_count: number of updates behind ``incoming_state``, used to weight ``"mean"`` states.
+                Defaults to ``self._update_count - 1``, which is the global state in ``forward``.
+            local_count: number of updates behind the current state, used to weight ``"mean"`` states
 
         """
+        if incoming_count is None:
+            incoming_count = self._update_count - 1
+        if incoming_count + local_count == 0:
+            # neither side has seen any data, fall back to a plain average
+            incoming_count = local_count = 1
         for attr in self._defaults:
             local_state = getattr(self, attr)
             if attr not in incoming_state:
@@ -494,7 +508,9 @@ class Metric(Module, ABC):
             if reduce_fn == dim_zero_sum:
                 reduced = global_state + local_state
             elif reduce_fn == dim_zero_mean:
-                reduced = ((self._update_count - 1) * global_state + local_state).float() / self._update_count
+                reduced = (incoming_count * global_state + local_count * local_state).float() / (
+                    incoming_count + local_count
+                )
             elif reduce_fn == dim_zero_max:
                 reduced = torch.max(global_state, local_state)
             elif reduce_fn == dim_zero_min:

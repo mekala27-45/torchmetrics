@@ -30,7 +30,7 @@ from torchmetrics import Metric
 from torchmetrics.aggregation import MeanMetric, SumMetric
 from torchmetrics.classification import BinaryAccuracy
 from torchmetrics.clustering import AdjustedRandScore
-from torchmetrics.image import StructuralSimilarityIndexMeasure
+from torchmetrics.image import PeakSignalNoiseRatio, StructuralSimilarityIndexMeasure
 from torchmetrics.regression import PearsonCorrCoef, R2Score
 from torchmetrics.utilities.imports import _TORCH_GREATER_EQUAL_2_8
 from unittests._helpers import seed_all
@@ -726,6 +726,47 @@ def test_merge_state_after_compute(incoming_as_metric):
         shard_metric.update(preds, target)
         aggregate.merge_state(shard_metric if incoming_as_metric else shard_metric.metric_state)
         assert aggregate.compute() == expected
+
+
+@pytest.mark.parametrize("incoming_as_metric", [True, False])
+def test_merge_state_mean_reduction_into_fresh_metric(incoming_as_metric):
+    """Check that ``mean`` reduced states are not lost when shards are merged into a metric with no updates."""
+    preds, target = torch.rand(2, 3, 8, 8), torch.rand(2, 3, 8, 8)
+    aggregate = PeakSignalNoiseRatio(data_range=1.0)
+    reference = PeakSignalNoiseRatio(data_range=1.0)
+    for i in range(2):
+        shard = PeakSignalNoiseRatio(data_range=1.0)
+        shard.update(preds[i : i + 1], target[i : i + 1])
+        reference.update(preds[i : i + 1], target[i : i + 1])
+        aggregate.merge_state(shard if incoming_as_metric else shard.metric_state)
+
+    assert aggregate.data_range == 1.0
+    assert torch.allclose(aggregate.compute(), reference.compute())
+    assert aggregate.update_count == 2
+
+
+def test_merge_state_mean_reduction_weights_by_update_count():
+    """Check that ``mean`` reduced states are weighted by how many updates each side has seen."""
+
+    class LastBatchMean(Metric):
+        full_state_update = False
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.add_state("value", tensor(0.0), dist_reduce_fx="mean")
+
+        def update(self, x: Tensor) -> None:
+            self.value = x.float().mean()
+
+        def compute(self) -> Tensor:
+            return self.value
+
+    metric1, metric2 = LastBatchMean(), LastBatchMean()
+    for _ in range(3):
+        metric1(tensor([1.0]))
+    metric2(tensor([5.0]))
+    metric1.merge_state(metric2)
+    assert torch.allclose(metric1.compute(), tensor(2.0))
 
 
 def test_merge_state_feature_raises_errors():
